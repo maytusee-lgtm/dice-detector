@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827">
+<meta name="description" content="ระบบตรวจจับเสียงและการเคลื่อนไหวลูกเต๋าผ่านกล้องมือถือ">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>DICE DETECTOR</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:#101827;color:#f8fafc;padding:18px}
+main{max-width:560px;margin:auto}h1{text-align:center;color:#93c5fd;font-size:25px;margin:8px 0}
+.sub{text-align:center;color:#aebbd0;margin:0 0 18px}
+.camera{position:relative;overflow:hidden;border-radius:18px;background:#050914;aspect-ratio:4/3}
+video{width:100%;height:100%;object-fit:cover}
+.guide{position:absolute;left:25%;top:17%;width:50%;height:66%;border:2px dashed #38bdf8;border-radius:14px;box-shadow:0 0 0 100vmax #0003;pointer-events:none}
+.guide span{position:absolute;top:-27px;left:0;font-size:12px;color:#bae6fd}
+.panel{background:#1e293b;border:1px solid #334155;border-radius:15px;padding:15px;margin-top:14px}
+.status{text-align:center;font-size:19px;font-weight:700;padding:12px;border-radius:12px;background:#334155}
+.score{text-align:center;font-size:42px;font-weight:800;margin:8px 0;color:#f8fafc}
+.muted{color:#aebbd0;font-size:13px;text-align:center}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.metric{background:#111c2d;padding:12px;border-radius:10px}
+.metric b{display:block;font-size:19px;margin-top:4px}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+button{border:0;border-radius:12px;padding:14px 10px;font-size:16px;font-weight:700;color:white;background:#2563eb}
+button.secondary{background:#475569}button:disabled{opacity:.5}
+.note{font-size:13px;line-height:1.55;color:#cbd5e1}
+#history{margin:8px 0 0;padding-left:20px;color:#e2e8f0;font-size:14px}
+canvas{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>🎲 DICE DETECTOR</h1>
+<p class="sub">ระบบตรวจจับลูกเต๋า 1 ลูก · สีขาว แต้มดำ</p>
+<div class="camera">
+  <video id="video" autoplay muted playsinline></video>
+  <div class="guide"><span>วางลูกเต๋าให้อยู่ในกรอบ</span></div>
+</div>
+<div class="panel">
+  <div class="status" id="status">กด “เริ่มตรวจจับ” เพื่อเปิดกล้อง</div>
+  <div class="score" id="score">—</div>
+  <div class="muted" id="scoreNote">ผลการอ่านแต้มจะแสดงหลังลูกเต๋าหยุดนิ่ง</div>
+  <div class="metrics">
+    <div class="metric">🔊 ระดับเสียง<b id="audio">0.000</b></div>
+    <div class="metric">📷 การเคลื่อนไหว<b id="motion">0%</b></div>
+  </div>
+  <div class="buttons">
+    <button id="start">เริ่มตรวจจับ</button>
+    <button id="stop" class="secondary" disabled>หยุด</button>
+  </div>
+  <div class="buttons">
+    <button id="read" class="secondary" disabled>อ่านแต้มตอนนี้</button>
+    <button id="install" class="secondary" hidden>เพิ่มลงหน้าจอหลัก</button>
+  </div>
+</div>
+<div class="panel">
+  <b>ประวัติการอ่านแต้ม</b>
+  <ol id="history"><li>ยังไม่มีผลการอ่าน</li></ol>
+</div>
+<div class="panel note">
+  <b>วิธีวางลูกเต๋า</b><br>
+  วางลูกเต๋าบนพื้นหลังที่ตัดกัน เช่น สีเทาหรือสีเข้ม ให้หน้าที่ต้องการอ่านหันเข้ากล้อง อยู่กลางกรอบ และมีแสงสว่างสม่ำเสมอ
+  <br><br>
+  <b>ข้อจำกัดของต้นแบบ</b><br>
+  ระบบนี้ใช้การวิเคราะห์ภาพแบบพื้นฐาน ไม่ใช่โมเดล AI ที่ผ่านการฝึก การอ่านแต้มอาจผิดเมื่อภาพเอียง เบลอ แสงสะท้อน หรือมีวัตถุสีดำอยู่ในกรอบ ควรตรวจผลด้วยสายตาเสมอ
+</div>
+<canvas id="work" width="320" height="240"></canvas>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'), canvas=$('work'), ctx=canvas.getContext('2d',{willReadFrequently:true});
+let stream=null, audioCtx=null, analyser=null, raf=0, running=false, previous=null;
+let rms=0, motion=0, lastActivity=0, active=false, quietFrames=0, lastReadAt=0;
+let deferredInstall=null, history=[];
+const setStatus=t=>$('status').textContent=t;
+
+window.addEventListener('beforeinstallprompt',e=>{
+  e.preventDefault(); deferredInstall=e; $('install').hidden=false;
+});
+$('install').onclick=async()=>{
+  if(!deferredInstall)return;
+  deferredInstall.prompt(); await deferredInstall.userChoice;
+  deferredInstall=null; $('install').hidden=true;
+};
+
+$('start').onclick=start;
+$('stop').onclick=stop;
+$('read').onclick=()=>readDice(true);
+
+async function start(){
+ if(running)return;
+ if(!navigator.mediaDevices?.getUserMedia){setStatus('เบราว์เซอร์นี้ไม่รองรับกล้อง');return;}
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({
+   video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},
+   audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}
+  });
+  video.srcObject=stream; await video.play();
+  const AC=window.AudioContext||window.webkitAudioContext;
+  audioCtx=new AC(); await audioCtx.resume();
+  analyser=audioCtx.createAnalyser(); analyser.fftSize=1024;
+  const src=audioCtx.createMediaStreamSource(stream); src.connect(analyser);
+  running=true; previous=null; lastActivity=performance.now();
+  $('start').disabled=true;$('stop').disabled=false;$('read').disabled=false;
+  setStatus('กำลังตรวจจับเสียงและการเคลื่อนไหว'); loop();
+ }catch(err){
+  setStatus('เปิดกล้อง/ไมโครโฟนไม่ได้: '+(err.name||err.message));
+ }
+}
+function loop(){
+ if(!running)return;
+ const buf=new Float32Array(analyser.fftSize);analyser.getFloatTimeDomainData(buf);
+ let sum=0;for(const v of buf)sum+=v*v;rms=Math.sqrt(sum/buf.length);
+ ctx.drawImage(video,0,0,160,120);
+ const d=ctx.getImageData(0,0,160,120).data;
+ if(previous){
+  let changed=0,total=0;
+  for(let i=0;i<d.length;i+=16){
+   const diff=Math.abs(d[i]-previous[i])+Math.abs(d[i+1]-previous[i+1])+Math.abs(d[i+2]-previous[i+2]);
+   if(diff>65)changed++;total++;
+  }
+  motion=changed/total;
+ }
+ previous=new Uint8ClampedArray(d);
+ $('audio').textContent=rms.toFixed(3);
+ $('motion').textContent=(motion*100).toFixed(1)+'%';
+ const now=performance.now(), isActive=rms>.045||motion>.07;
+ if(isActive){lastActivity=now;quietFrames=0;if(!active){active=true;setStatus('🎲 ตรวจพบการเขย่า/เคลื่อนไหว');}}
+ else if(active){
+  quietFrames++;
+  if(now-lastActivity>1000&&quietFrames>8){
+   active=false;setStatus('หยุดนิ่งแล้ว — กำลังประเมินแต้ม');readDice(false);
+  }
+ }
+ raf=requestAnimationFrame(loop);
+}
+function readDice(manual){
+ // Analyze a central region; user should align the visible die face within the guide.
+ ctx.drawImage(video,0,0,320,240);
+ const image=ctx.getImageData(80,40,160,160), w=image.width,h=image.height,p=image.data;
+ const gray=new Uint8Array(w*h);
+ for(let i=0;i<w*h;i++){
+  const j=i*4;gray[i]=.299*p[j]+.587*p[j+1]+.114*p[j+2];
+ }
+ // Use dark-pixel connected components. Restrict tiny specks and large dark background regions.
+ const mask=new Uint8Array(w*h), seen=new Uint8Array(w*h);
+ for(let i=0;i<gray.length;i++) if(gray[i]<75)mask[i]=1;
+ const blobs=[];
+ for(let i=0;i<mask.length;i++){
+  if(!mask[i]||seen[i])continue;
+  const stack=[i];seen[i]=1;let area=0,minX=w,maxX=0,minY=h,maxY=0;
+  while(stack.length){
+   const q=stack.pop(),x=q%w,y=(q/w)|0;area++;
+   minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);
+   const ns=[x?q-1:-1,x<w-1?q+1:-1,y?q-w:-1,y<h-1?q+w:-1];
+   for(const n of ns)if(n>=0&&mask[n]&&!seen[n]){seen[n]=1;stack.push(n);}
+  }
+  const bw=maxX-minX+1,bh=maxY-minY+1;
+  if(area>=5&&area<=900&&bw>=2&&bh>=2&&bw<45&&bh<45)blobs.push({area,bw,bh});
+ }
+ const n=blobs.length;
+ const valid=n>=1&&n<=6;
+ if(valid){
+  $('score').textContent=String(n);
+  $('scoreNote').textContent='จำนวนกลุ่มจุดสีดำที่ตรวจพบ (ผลประเมินเบื้องต้น)';
+  setStatus(manual?'อ่านภาพด้วยตนเองแล้ว':'หยุดนิ่ง — ประเมินแต้มแล้ว');
+  if(manual||performance.now()-lastReadAt>2500){
+   history.unshift({n,time:new Date().toLocaleTimeString('th-TH')});history=history.slice(0,8);
+   $('history').innerHTML=history.map(x=>`<li>${x.n} แต้ม — ${x.time}</li>`).join('');
+   lastReadAt=performance.now();
+  }
+ }else{
+  $('score').textContent='?';
+  $('scoreNote').textContent='อ่านไม่ได้แน่ชัด — จัดลูกเต๋าให้อยู่กลางกรอบและลองอีกครั้ง';
+  if(manual)setStatus('ยังอ่านแต้มไม่ได้');
+ }
+}
+async function stop(){
+ running=false;cancelAnimationFrame(raf);
+ if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
+ if(audioCtx){await audioCtx.close();audioCtx=null;}
+ video.srcObject=null;previous=null;active=false;
+ $('start').disabled=false;$('stop').disabled=true;$('read').disabled=true;
+ setStatus('หยุดระบบแล้ว');
+}
+if('serviceWorker'in navigator && location.protocol.startsWith('http')){
+ window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+}
+</script>
+</body>
+</html>
